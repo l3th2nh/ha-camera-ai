@@ -26,6 +26,10 @@ from . import door_algo
 
 _LOGGER = logging.getLogger(__name__)
 INTERVAL = 2.0
+STREAM_MIN_FPS = 2.0      # camera_fps (Frigate /api/stats) dưới mức này → luồng camera đang gián đoạn
+STREAM_HOLD = 20.0        # giây tiếp tục đóng băng sau khi luồng hồi phục (ảnh đầu sau kết nối lại hay bị nhoè/xám)
+STALE_TICKS = 3           # ảnh y hệt nhau chừng này lần đo liên tiếp → luồng treo
+STORE_VERSION = 2         # v0.5: kho mẫu v0.4 bị nhiễm ảnh cửa mở → bỏ, học lại
 
 
 @dataclass
@@ -60,10 +64,18 @@ def parse_doors(text: str) -> list[DoorConf]:
     return out
 
 
-def _measure(jpeg: bytes, doors: list[DoorConf]) -> tuple[str, dict]:
+def _measure(jpeg: bytes, doors: list[DoorConf]) -> tuple[float, float, dict]:
+    """→ (độ bão hoà màu, độ sáng tường đối chứng, {cửa: (đặc trưng, tỉ lệ sáng cửa/tường)})."""
     im = Image.open(io.BytesIO(jpeg)).convert("RGB")
-    mode = door_algo.frame_mode(im)
-    return mode, {d.key: door_algo.features(door_algo.rectify(im, d.quad), d.band) for d in doors}
+    if im.size != (door_algo.FRAME_W, door_algo.FRAME_H):
+        im = im.resize((door_algo.FRAME_W, door_algo.FRAME_H))
+    sat = door_algo.frame_sat(im)
+    ref = door_algo.ref_level(im)
+    out = {}
+    for d in doors:
+        raw = door_algo.rectify(im, d.quad)
+        out[d.key] = (door_algo.features(raw, d.band), door_algo.lum_ratio(raw, d.band, ref))
+    return sat, ref, out
 
 
 class DoorVision:
@@ -71,6 +83,13 @@ class DoorVision:
                  on_change: Callable[[DoorConf, Any], Any]) -> None:
         self.hass, self.rt, self.camera, self.doors = hass, rt, camera, doors
         self.trackers = {d.key: door_algo.DoorTracker() for d in doors}
+        self.scene = door_algo.Scene()
+        self.frozen = False
+        self.stream_ok = True
+        self.stream_bad_until = 0.0
+        self.stream_drops = 0
+        self._last_jpeg_hash: int | None = None
+        self._same = 0
         self.last_change: dict[str, str | None] = {d.key: None for d in doors}
         self._on_change = on_change
         self._store = Store(hass, 1, "camera_ai.doors")
@@ -83,6 +102,9 @@ class DoorVision:
     # ---------- vòng đời ----------
     async def async_start(self) -> None:
         saved = await self._store.async_load() or {}
+        if saved and saved.get("_version") != STORE_VERSION:
+            _LOGGER.warning("Camera AI: bỏ kho mẫu cửa cuốn cũ (v0.4 — đã nhiễm ảnh cửa mở), học lại từ đầu")
+            saved = {k: {"last_change": v.get("last_change")} for k, v in saved.items() if isinstance(v, dict)}
         for d in self.doors:
             sd = saved.get(d.key) or {}
             # Viền cửa (hoặc dải hàng) đã đổi → kho mẫu cũ chụp theo vùng khác, giữ lại sẽ báo nhầm → bỏ
@@ -118,14 +140,16 @@ class DoorVision:
         jpeg = await self._fetch()
         if jpeg is None:
             raise RuntimeError(self.last_error or "Không lấy được ảnh từ Frigate")
-        mode, feats = await self.hass.async_add_executor_job(_measure, jpeg, self.doors)
+        sat, ref, feats = await self.hass.async_add_executor_job(_measure, jpeg, self.doors)
         now = dt_util.utcnow()
+        mode, _ = self.scene.update(sat, ref, now.timestamp())
         for d in self.doors:
             if key and d.key != key:
                 continue
             tr = self.trackers[d.key]
             was = tr.is_open
-            tr.seed(feats[d.key], mode, now.timestamp())
+            g, lr = feats[d.key]
+            tr.seed(g, mode, now.timestamp(), lr)
             if was:
                 self.last_change[d.key] = now.isoformat()
                 self.hass.async_create_task(self._on_change(d, tr))
@@ -151,14 +175,44 @@ class DoorVision:
             self.last_error = f"HA đang dừng: {err}"
             return None
 
+    async def _stream_health(self, jpeg: bytes, now: float) -> bool:
+        """Luồng camera có khoẻ không: Frigate camera_fps đủ & ảnh không đứng hình. Sau sự cố còn giữ STREAM_HOLD giây."""
+        bad = False
+        try:
+            async with async_get_clientsession(self.hass).get(
+                f"{self.rt.frigate_url}/api/stats", timeout=aiohttp.ClientTimeout(total=5)) as r:
+                if r.status == 200:
+                    cam = ((await r.json()).get("cameras") or {}).get(self.camera) or {}
+                    fps = cam.get("camera_fps")
+                    if fps is not None and float(fps) < STREAM_MIN_FPS:
+                        bad = True
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            pass  # không đọc được thống kê → dựa vào kiểm tra đứng hình bên dưới
+        h = hash(jpeg)
+        self._same = self._same + 1 if h == self._last_jpeg_hash else 0
+        self._last_jpeg_hash = h
+        if self._same >= STALE_TICKS:
+            bad = True
+        if bad:
+            if self.stream_ok:
+                self.stream_drops += 1
+                _LOGGER.info("Camera AI: luồng camera '%s' gián đoạn — tạm ngừng kết luận cửa cuốn", self.camera)
+            self.stream_bad_until = now + STREAM_HOLD
+        self.stream_ok = now >= self.stream_bad_until
+        return self.stream_ok
+
     async def _tick(self) -> None:
         try:
             jpeg = await self._fetch()
             if jpeg is None:
                 self._notify_listeners()
                 return
-            mode, feats = await self.hass.async_add_executor_job(_measure, jpeg, self.doors)
             now = dt_util.utcnow()
+            healthy = await self._stream_health(jpeg, now.timestamp())
+            sat, ref, feats = await self.hass.async_add_executor_job(_measure, jpeg, self.doors)
+            mode, frozen = self.scene.update(sat, ref, now.timestamp(),
+                                             fracs=[self.trackers[d.key].frac for d in self.doors])
+            self.frozen = frozen or not healthy
             for d in self.doors:
                 tr = self.trackers[d.key]
                 sensor_closed = None
@@ -166,7 +220,8 @@ class DoorVision:
                         s.state in ("on", "off", "open", "closed"):
                     sensor_closed = s.state in ("off", "closed")
                 before = tr.is_open
-                tr.update(feats[d.key], mode, now.timestamp(), sensor_closed)
+                g, lr = feats[d.key]
+                tr.update(g, mode, now.timestamp(), sensor_closed, frozen=self.frozen, lr=lr)
                 if tr.is_open != before:
                     self.last_change[d.key] = now.isoformat()
                     if before is not None:
@@ -192,6 +247,7 @@ class DoorVision:
         self._last_save = now
         data = {d.key: {**self.trackers[d.key].dump(), "last_change": self.last_change[d.key],
                         "quad": list(d.quad), "band": list(d.band)} for d in self.doors}
+        data["_version"] = STORE_VERSION
         await self._store.async_save(data)
 
     # ---------- cho panel ----------
@@ -205,6 +261,9 @@ class DoorVision:
             out.append({
                 "key": d.key, "name": d.name, "quad": list(d.quad), "band": list(d.band),
                 "is_open": tr.is_open, "pct": tr.pct, "frac": round(tr.frac, 3), "mode": tr.mode,
+                "lum_dev": round(tr.lum_dev, 3), "frozen": self.frozen,
+                "last_light": self.scene.last_light, "stream_ok": self.stream_ok,
+                "stream_drops": self.stream_drops, "purged": tr.purged,
                 "has_ref": [m for m, v in tr.bank.items() if v],
                 "n_ref": sum(len(v) for v in tr.bank.values()),
                 "last_change": self.last_change[d.key], "sensor": d.sensor, "sensor_state": sensor_state,

@@ -16,7 +16,8 @@ Tích hợp HACS quản lý phần **Frigate** trong Home Assistant:
   thư viện khuôn mặt, liên kết nhanh tới Frigate · Immich · NAS.
 
 - 🚪 **Cửa cuốn đóng/mở bằng camera** (không cần cảm biến): mỗi cửa là 1 vùng tứ giác trên ảnh camera. Tích hợp
-  so cấu trúc ảnh với **kho mẫu "cửa đóng"** tự cập nhật theo ánh sáng (ngày/đêm hồng ngoại) → `binary_sensor`
+  so cấu trúc ảnh với **kho mẫu "cửa đóng"** tự cập nhật theo ánh sáng (ngày/đêm hồng ngoại), chống báo nhầm khi luồng
+  camera rớt / đổi sáng / kho mẫu nhiễm (v0.5.0) → `binary_sensor`
   (garage_door) + `sensor` % mở + sự kiện `camera_ai_door` cho automation + thông báo (tùy chọn). Panel vẽ viền cửa
   lên ảnh trực tiếp và có nút *Đặt lại mẫu* (bấm khi cửa đang đóng).
 
@@ -55,3 +56,19 @@ Cửa phụ | 1142,102,1010,462,1262,592,1280,190 | 0-0.6 |
 - Toạ độ trên khung **1280×720**, thứ tự góc: trên-trái, dưới-trái, dưới-phải, trên-phải của **phần cánh cửa nhìn thấy** (không gồm dầm/tường). Đổi viền → kho mẫu cũ tự xoá, học lại.
 - *Dải hàng* `0-0.6` = chỉ dùng 60% phía trên (khi chân cửa hay bị xe che).
 - Sự kiện cho automation: `camera_ai_door` với `door`, `open` (true/false), `frac`.
+- *Cảm biến* (tùy chọn, vd Zigbee): dùng làm đáp án — chỉ học mẫu khi cảm biến báo đóng, tự dọn mẫu học nhầm.
+  Cửa đã có cảm biến thì camera **không gửi thông báo** (tránh báo trùng — cảm biến/tích hợp `cua_cuon` lo việc đó),
+  chỉ cung cấp % mở và nhật ký.
+
+### Chống báo nhầm (v0.5.0)
+- **Luồng camera rớt** (Wi-Fi yếu) → Frigate trả ảnh hỏng → trước đây báo "cả 2 cửa mở" cùng lúc. Nay hỏi
+  `/api/stats` (camera_fps) + phát hiện ảnh đứng hình → tạm ngừng kết luận đến 20s sau khi luồng hồi phục.
+- **Kho mẫu "đóng" không còn bị nhiễm ảnh cửa mở**: chỉ học khi đã đóng ổn định đủ lâu, mẫu mới phải gần mẫu gốc
+  (gieo khi người dùng/cảm biến xác nhận), gieo mẫu chỉ khi cảnh đứng yên. Lên v0.5.0 kho cũ bị xoá, học lại.
+- **Ngày/đêm có trễ** (ảnh IR bão hoà ≈ 0; ảnh chạng vạng ~5 không còn bị coi là đêm).
+- **Đổi sáng toàn khung** (tường đối chứng đổi sáng VÀ mọi cửa cùng khác) → đóng băng vài giây.
+- **Tiêu chí ánh sáng**: tỉ lệ sáng cửa/tường lệch khỏi lúc đóng là bằng chứng bổ sung cho "mở".
+- Xác nhận theo **thời gian**: mở giữ ≥ 6s, đóng giữ ≥ 10s.
+- Kiểm chứng trên 25 giờ bản ghi thật (24–25/12/2026, 43.789 khung 2s): cửa chính 12/12 lượt khớp Zigbee, 0 báo
+  nhầm, 0 chập chờn (v0.4 đang chạy: 23 lượt, 6 sai hẳn); cửa phụ 10 lượt, cả 10 kiểm bằng mắt là cửa mở thật
+  (v0.4 đang chạy: 27 lượt).

@@ -145,7 +145,10 @@ class CameraAI:
         }
         self.hass.bus.async_fire("camera_ai_door", {
             "door": d.name, "key": d.key, "open": st.is_open, "frac": round(st.frac, 3)})
-        if self.door_notify and not self.snooze_until:
+        if d.sensor:
+            # Cửa có cảm biến thật (vd Zigbee, tích hợp cua_cuon lo thông báo) → camera chỉ ghi nhật ký, không báo trùng
+            entry["reason"] = "cửa có cảm biến thật — thông báo do cảm biến lo"
+        elif self.door_notify and not self.snooze_until:
             icon = "🔓" if st.is_open else "🔒"
             verb = "vừa MỞ" if st.is_open else "đã ĐÓNG"
             res = await self.send(f"📷 {d.name}", f"{icon} {d.name} {verb} lúc {dt_util.now():%H:%M} (nhận diện bằng camera)",

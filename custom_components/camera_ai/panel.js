@@ -224,6 +224,9 @@ class CameraAIPanel extends HTMLElement {
       return `<div class="door ${cls}"><div class="ic">${x.is_open ? "🔓" : "🔒"}</div>
         <div><div class="st">${esc(x.name)}: ${st}</div>
         <div class="meta">từ ${since} · ảnh ${x.mode === "night" ? "đêm (IR)" : "ngày"} · mẫu: ${x.has_ref.join("/") || "chưa có"}${sensorTxt(x)}</div>
+        ${x.stream_ok === false ? `<div class="meta" style="color:#ffb24c">⚠ Luồng camera đang gián đoạn — tạm ngừng kết luận</div>`
+          : x.frozen ? `<div class="meta" style="color:#ffb24c">⏸ Ánh sáng vừa thay đổi — chờ ổn định</div>` : ""}
+        ${(x.stream_drops || x.purged) ? `<div class="meta">luồng rớt ${x.stream_drops || 0} lần · mẫu nhiễm đã dọn ${x.purged || 0}</div>` : ""}
         ${x.is_open ? `<div class="bar2"><i style="width:${Math.max(4, x.pct)}%"></i></div>` : ""}</div>
         <button class="btn" data-dr="${esc(x.key)}" title="Bấm khi cửa đang ĐÓNG để lấy ảnh hiện tại làm mẫu">Đặt lại mẫu</button></div>`;
     }).join("");
